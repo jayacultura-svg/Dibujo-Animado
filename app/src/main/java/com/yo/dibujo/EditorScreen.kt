@@ -19,6 +19,9 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.graphics.drawscope.Stroke as DrawStroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -107,11 +110,21 @@ fun EditorScreen() {
         )
     }
 
-    // Reproducción: avanza fotogramas según los FPS.
+    // Reproducción: recorre los pasos de la animación (cuadros y movimientos) según los FPS.
     LaunchedEffect(project.playing, project.fps) {
-        while (project.playing) {
-            delay(1000L / project.fps)
-            project.current = (project.current + 1) % project.frames.size
+        if (!project.playing) return@LaunchedEffect
+        try {
+            val list = project.steps()
+            var i = project.firstStepOf(project.current)
+            while (project.playing && list.isNotEmpty()) {
+                val s = list[i % list.size]
+                project.shown = s
+                project.current = project.frames.indexOf(s.frame).coerceAtLeast(0)
+                delay(1000L / project.fps)
+                i++
+            }
+        } finally {
+            project.shown = null
         }
     }
 
@@ -216,6 +229,39 @@ fun EditorScreen() {
             }
         }
 
+        // --- Movimiento del dibujo de este cuadro ---
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Animar:", style = MaterialTheme.typography.labelLarge)
+            Motion.entries.forEach { m ->
+                FilterChip(
+                    selected = project.frame.motion == m,
+                    onClick = {
+                        project.playing = false
+                        project.frame.motion = m
+                    },
+                    label = { Text(m.label) },
+                )
+            }
+        }
+        if (project.frame.motion != Motion.NONE) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Duración ${"%.1f".format(project.frame.seconds)} s", style = MaterialTheme.typography.bodySmall)
+                Slider(
+                    value = project.frame.seconds,
+                    onValueChange = { project.frame.seconds = it },
+                    valueRange = 0.5f..8f,
+                    modifier = Modifier.weight(1f).padding(start = 8.dp),
+                )
+            }
+        }
+
         // --- Audio ---
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 8.dp),
@@ -265,7 +311,7 @@ private fun DrawingCanvas(project: Project, color: Color, width: Float, eraser: 
         Modifier.fillMaxSize()
             .clipToBounds()
             .onSizeChanged { project.canvasW = it.width; project.canvasH = it.height }
-            .pointerInput(project.current, color, width, eraser) {
+            .pointerInput(project.current, color, width, eraser, project.playing) {
                 if (project.playing) return@pointerInput
                 detectDragGestures(
                     onDragStart = { pos ->
@@ -284,30 +330,46 @@ private fun DrawingCanvas(project: Project, color: Color, width: Float, eraser: 
                 )
             },
     ) {
-        // Papel cebolla: cuadro anterior en transparencia.
-        if (onion && !project.playing && project.current > 0) {
-            project.frames[project.current - 1].strokes.forEach { drawStroke(it, 0.25f) }
+        val shown = project.shown
+        if (shown != null) {
+            // Reproduciendo: el dibujo con su movimiento aplicado.
+            val w = size.width
+            val h = size.height
+            val pose = shown.pose(w, h)
+            val center = shown.frame.bounds(w, h).center
+            withTransform({
+                translate(pose.dx, pose.dy)
+                rotate(pose.rot, center)
+                scale(pose.scale, pose.scale, center)
+            }) {
+                for ((s, n) in shown.frame.visible(pose.reveal)) drawStroke(s, 1f, n)
+            }
+        } else {
+            // Editando: papel cebolla (cuadro anterior en transparencia) y cuadro actual.
+            if (onion && project.current > 0) {
+                project.frames[project.current - 1].strokes.forEach { drawStroke(it, 0.25f) }
+            }
+            project.frame.strokes.forEach { drawStroke(it, 1f) }
         }
-        project.frame.strokes.forEach { drawStroke(it, 1f) }
     }
 }
 
-private fun DrawScope.drawStroke(s: Stroke, alpha: Float) {
+private fun DrawScope.drawStroke(s: Stroke, alpha: Float, count: Int = s.points.size) {
     val pts = s.points
-    if (pts.isEmpty()) return
+    if (count <= 0) return
     val c = s.color.copy(alpha = alpha)
-    if (pts.size == 1) {
+    if (count == 1) {
         drawCircle(c, s.width / 2f, pts[0])
         return
     }
     // Curva suave entre puntos (punto medio como control).
     val path = Path().apply {
         moveTo(pts[0].x, pts[0].y)
-        for (i in 1 until pts.size) {
+        for (i in 1 until count) {
             val mid = Offset((pts[i - 1].x + pts[i].x) / 2f, (pts[i - 1].y + pts[i].y) / 2f)
             quadraticBezierTo(pts[i - 1].x, pts[i - 1].y, mid.x, mid.y)
         }
-        lineTo(pts.last().x, pts.last().y)
+        lineTo(pts[count - 1].x, pts[count - 1].y)
     }
     drawPath(path, c, style = DrawStroke(width = s.width, cap = StrokeCap.Round, join = StrokeJoin.Round))
 }

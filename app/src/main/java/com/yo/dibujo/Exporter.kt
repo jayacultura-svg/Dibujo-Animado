@@ -43,11 +43,13 @@ object Exporter {
         val fps = project.fps
 
         val usPerFrame = 1_000_000L / fps
+        // Animación completa: los cuadros con movimiento se expanden en varios pasos.
+        val steps = project.steps()
 
         // Audio: se convierte a AAC y se recorta a la duración del video antes de empezar.
         val audioFile = project.audioUri?.let { u ->
             File(context.cacheDir, "audio_${System.currentTimeMillis()}.m4a").also {
-                AudioTranscoder.transcodeToAac(context, u, it, (project.frames.size + 1) * usPerFrame)
+                AudioTranscoder.transcodeToAac(context, u, it, (steps.size + 1) * usPerFrame)
             }
         }
         val audioEx = audioFile?.let { f ->
@@ -107,12 +109,12 @@ object Exporter {
 
             val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
             val pixels = IntArray(outW * outH)
-            val n = project.frames.size
+            val n = steps.size
 
             // El último fotograma se envía dos veces para que tenga duración propia en el MP4.
             for (i in 0..n) {
-                val frame = project.frames[minOf(i, n - 1)]
-                renderFrame(frame, bmp, scale)
+                val step = steps[minOf(i, n - 1)]
+                renderStep(step, bmp, scale, srcW.toFloat(), srcH.toFloat())
                 bmp.getPixels(pixels, 0, outW, 0, 0, outW, outH)
 
                 val idx = nextInput()
@@ -171,7 +173,8 @@ object Exporter {
 
     // ---------- Render de un fotograma a Bitmap ----------
 
-    private fun renderFrame(frame: Frame, bmp: Bitmap, scale: Float) {
+    /** Dibuja un paso de la animación. Las coordenadas del lienzo se escalan con canvas.scale. */
+    private fun renderStep(step: Step, bmp: Bitmap, scale: Float, srcW: Float, srcH: Float) {
         val canvas = Canvas(bmp)
         canvas.drawColor(AColor.WHITE)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -179,27 +182,37 @@ object Exporter {
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
-        for (s in frame.strokes) {
+        val pose = step.pose(srcW, srcH)
+        val b = step.frame.bounds(srcW, srcH)
+
+        canvas.save()
+        canvas.scale(scale, scale)
+        canvas.translate(pose.dx, pose.dy)
+        canvas.rotate(pose.rot, b.center.x, b.center.y)
+        canvas.scale(pose.scale, pose.scale, b.center.x, b.center.y)
+
+        for ((s, count) in step.frame.visible(pose.reveal)) {
             val pts = s.points
-            if (pts.isEmpty()) continue
+            if (count <= 0) continue
             paint.color = s.color.toArgb()
-            paint.strokeWidth = s.width * scale
-            if (pts.size == 1) {
+            paint.strokeWidth = s.width
+            if (count == 1) {
                 paint.style = Paint.Style.FILL
-                canvas.drawCircle(pts[0].x * scale, pts[0].y * scale, s.width * scale / 2f, paint)
+                canvas.drawCircle(pts[0].x, pts[0].y, s.width / 2f, paint)
                 paint.style = Paint.Style.STROKE
                 continue
             }
             val path = Path()
-            path.moveTo(pts[0].x * scale, pts[0].y * scale)
-            for (i in 1 until pts.size) {
-                val mx = (pts[i - 1].x + pts[i].x) / 2f * scale
-                val my = (pts[i - 1].y + pts[i].y) / 2f * scale
-                path.quadTo(pts[i - 1].x * scale, pts[i - 1].y * scale, mx, my)
+            path.moveTo(pts[0].x, pts[0].y)
+            for (i in 1 until count) {
+                val mx = (pts[i - 1].x + pts[i].x) / 2f
+                val my = (pts[i - 1].y + pts[i].y) / 2f
+                path.quadTo(pts[i - 1].x, pts[i - 1].y, mx, my)
             }
-            path.lineTo(pts.last().x * scale, pts.last().y * scale)
+            path.lineTo(pts[count - 1].x, pts[count - 1].y)
             canvas.drawPath(path, paint)
         }
+        canvas.restore()
     }
 
     // ---------- ARGB -> YUV420 (BT.601, rango limitado) ----------
